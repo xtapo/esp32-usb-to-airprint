@@ -161,6 +161,9 @@ static void job_close(void *ctx, bool ok)
     usb_printer_job_end();      // sends the job's last bytes: a cancel may still need the timer
     esp_timer_stop(s_cancel_timer);
     s_job_running = false;
+    // Keep the job's final status visible for immediate error attribution, then let the
+    // next 2 s idle poll auto-clear any latched CAPT error once hardware is healthy.
+    s_last_poll_us = esp_timer_get_time();
     if (!ok && usb_printer_connected()) {
         ESP_LOGW(TAG, "job failed, resetting printer");
         usb_printer_soft_reset();
@@ -540,6 +543,7 @@ esp_err_t airprint_esp_start(const char *hostname, void (*on_job_state)(bool pri
     // live state for the web UI (GET /events)
     events_add_source("printer", airprint_status_json, NULL);
     events_add_source("scan", scan_service_status_json, NULL);
+    airprint_set_force_a4(wifi_force_a4());
     if (airprint_start(&s_cfg) != 0 || events_start() != 0)
         return ESP_FAIL;
     esp_err_t err = start_mdns(hostname);

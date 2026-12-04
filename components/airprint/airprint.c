@@ -85,7 +85,29 @@ static job_t s_jobs[MAX_JOBS];      // ring of recent jobs
 static int s_next_id = 1;
 static job_t *s_active;             // pending or processing job
 static time_t s_start;
+static time_t s_config_change;
 static int s_connections;
+static volatile bool s_force_a4 = false;
+
+void airprint_set_force_a4(bool enable)
+{
+    bool changed = false;
+    pthread_mutex_lock(&s_lock);
+    if (s_force_a4 != enable) {
+        s_force_a4 = enable;
+        s_config_change = time(NULL);
+        changed = true;
+        LOGI("force-A4 %s", enable ? "enabled" : "disabled");
+    }
+    pthread_mutex_unlock(&s_lock);
+    if (changed)
+        events_poke();
+}
+
+bool airprint_get_force_a4(void)
+{
+    return s_force_a4;
+}
 
 // ===========================================================================
 // HTTP connection
@@ -449,11 +471,17 @@ static void media_col(ipp_out_t *o, const char *name, const char *key, int x, in
     ipp_out_coll_end(o);
 }
 
+static int effective_npapers(const printer_driver_t *d)
+{
+    return (s_force_a4 && d->npapers > 1) ? 1 : d->npapers;
+}
+
 // media-col-database / -ready: one value per paper of the driver
 static void media_cols(ipp_out_t *o, const char *name)
 {
     const printer_driver_t *d = s_cfg->driver;
-    for (int i = 0; i < d->npapers; i++)
+    int n = effective_npapers(d);
+    for (int i = 0; i < n; i++)
         media_col(o, i ? NULL : name, d->papers[i].pwg, d->papers[i].width, d->papers[i].height);
 }
 
@@ -461,8 +489,9 @@ static void media_cols(ipp_out_t *o, const char *name)
 static const char **media_names(const char *names[MAX_PAPERS + 1])
 {
     const printer_driver_t *d = s_cfg->driver;
+    int np = effective_npapers(d);
     int n = 0;
-    for (; n < d->npapers && n < MAX_PAPERS; n++)
+    for (; n < np && n < MAX_PAPERS; n++)
         names[n] = d->papers[n].pwg;
     names[n] = NULL;
     return names;
@@ -565,7 +594,8 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
     if (W("media-ready"))
         ipp_out_strs(o, IPP_TAG_KEYWORD, "media-ready", media_names(papers));
     if (W("media-size-supported")) {
-        for (int i = 0; i < drv->npapers; i++) {
+        int np = effective_npapers(drv);
+        for (int i = 0; i < np; i++) {
             ipp_out_coll_begin(o, i ? NULL : "media-size-supported");
             ipp_out_member(o, "x-dimension");
             ipp_out_int(o, IPP_TAG_INTEGER, NULL, drv->papers[i].width);
@@ -645,9 +675,10 @@ static void add_printer_attrs(ipp_out_t *o, const conn_t *c, const filter_t *f)
     if (W("print-rendering-intent-supported"))
         ipp_out_str(o, IPP_TAG_KEYWORD, "print-rendering-intent-supported", "auto");
     if (W("printer-config-change-date-time"))
-        ipp_out_date(o, "printer-config-change-date-time", s_start);
+        ipp_out_date(o, "printer-config-change-date-time", s_config_change);
     if (W("printer-config-change-time"))
-        ipp_out_int(o, IPP_TAG_INTEGER, "printer-config-change-time", 0);
+        ipp_out_int(o, IPP_TAG_INTEGER, "printer-config-change-time",
+                    (int32_t)(s_config_change > s_start ? s_config_change - s_start : 0));
     if (W("printer-current-time"))
         ipp_out_date(o, "printer-current-time", now);
     if (W("printer-device-id"))
@@ -930,6 +961,14 @@ typedef struct {
     int dpi;
     int err;                    // first failure, an IPP status
     bool drv_err;               // driver page callback failed
+    bool force_a4;              // snapshotted at job start
+    bool scale;                 // downscaling oversized/Letter raster to A4
+    int src_w, src_h, bytes_pp;
+    int dst_w, dst_h;
+    int fit_w, fit_h, pad_x, pad_y;
+    int dst_y;
+    uint32_t x_step;            // 16.16 fixed-point src_w / fit_w
+    uint8_t *scale_buf;
 } pipe_t;
 
 static int pipe_write(void *ctx, const uint8_t *data, size_t len)
@@ -957,6 +996,16 @@ static int pipe_read(void *ctx, uint8_t *buf, size_t len, int timeout_ms)
     return s_cfg->job_read ? s_cfg->job_read(s_cfg->ctx, buf, len, timeout_ms) : -1;
 }
 
+static int pipe_emit_drv_line(pipe_t *p, int y, const uint8_t *px)
+{
+    int64_t t0 = now_us();
+    int r = s_cfg->driver->page_line(p->drv_job, y, px) ? 4 : 0;
+    if (r)
+        p->drv_err = true;
+    p->render_us += now_us() - t0;
+    return r;
+}
+
 static int pipe_page_begin(void *user, const raster_page_t *pg)
 {
     pipe_t *p = user;
@@ -969,7 +1018,12 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
         return 2;
     }
     if (!p->drv_job) {
-        int paper = printer_driver_paper_for(d, pg->height, pg->dpi);
+        p->force_a4 = s_force_a4;
+        int detected = printer_driver_paper_for(d, pg->height, pg->dpi);
+        int paper = p->force_a4 ? 0 : detected;
+        if (p->force_a4 && detected != 0)
+            LOGI("job %d: force-A4 %s -> %s (%dx%d %d dpi)", p->job->id, d->papers[detected].name, d->papers[0].name,
+                 pg->width, pg->height, pg->dpi);
         int sides = d->duplex ? (p->job->sides ? p->job->sides : pg->sides) : PRINTER_SIDES_ONE_SIDED;
         p->io = (printer_io_t){.write = pipe_write,
                                .sync = pipe_sync,
@@ -993,9 +1047,55 @@ static int pipe_page_begin(void *user, const raster_page_t *pg)
         p->err = IPP_DOCUMENT_FORMAT_ERROR;
         return 2;
     }
+
+    free(p->scale_buf);
+    p->scale_buf = NULL;
+    p->scale = false;
+    int a4_w = (int)((long)d->papers[0].width * pg->dpi / 2540);
+    int a4_h = (int)((long)d->papers[0].height * pg->dpi / 2540);
+    int tol = pg->dpi / 18;
+    int out_w = pg->width;
+    int out_h = pg->height;
+    if (p->force_a4 && (pg->width > a4_w + tol || pg->height > a4_h + tol)) {
+        p->scale_buf = AP_MALLOC_FAST((size_t)a4_w * (size_t)pg->bytes_pp);
+        if (p->scale_buf) {
+            if ((int64_t)pg->width * a4_h >= (int64_t)pg->height * a4_w) {
+                p->fit_w = a4_w;
+                p->fit_h = (int)((int64_t)pg->height * a4_w / pg->width);
+            } else {
+                p->fit_h = a4_h;
+                p->fit_w = (int)((int64_t)pg->width * a4_h / pg->height);
+            }
+            if (p->fit_w < 1)
+                p->fit_w = 1;
+            if (p->fit_h < 1)
+                p->fit_h = 1;
+            p->pad_x = (a4_w - p->fit_w) / 2;
+            p->pad_y = (a4_h - p->fit_h) / 2;
+            p->src_w = pg->width;
+            p->src_h = pg->height;
+            p->bytes_pp = pg->bytes_pp;
+            p->dst_w = a4_w;
+            p->dst_h = a4_h;
+            p->dst_y = 0;
+            p->x_step = (uint32_t)(((uint64_t)pg->width << 16) / (uint64_t)p->fit_w);
+            memset(p->scale_buf, 0xff, (size_t)a4_w * (size_t)pg->bytes_pp);
+            p->scale = true;
+            out_w = a4_w;
+            out_h = a4_h;
+            LOGI("job %d: scaling page %d %dx%d -> %dx%d (fit %dx%d, pad %d,%d)", p->job->id, pg->page, pg->width,
+                 pg->height, a4_w, a4_h, p->fit_w, p->fit_h, p->pad_x, p->pad_y);
+        } else {
+            LOGW("job %d: no memory for A4 scaler, printing unscaled", p->job->id);
+        }
+    }
+
     p->job->line = 0;
     p->job->height = pg->height;
-    if (d->page_begin(p->drv_job, pg->width, pg->height, pg->bytes_pp)) {
+    if (d->page_begin(p->drv_job, out_w, out_h, pg->bytes_pp)) {
+        free(p->scale_buf);
+        p->scale_buf = NULL;
+        p->scale = false;
         p->drv_err = true;
         return 4;
     }
@@ -1011,18 +1111,72 @@ static int pipe_line(void *user, int y, const uint8_t *px)
     if ((y & 63) == 63)
         vTaskDelay(1);      // let the idle task run (task watchdog)
 #endif
-    int64_t t0 = now_us();
-    int r = s_cfg->driver->page_line(p->drv_job, y, px) ? 4 : 0;
-    if (r)
-        p->drv_err = true;
-    p->render_us += now_us() - t0;
+    if (!p->scale) {
+        int r = pipe_emit_drv_line(p, y, px);
+        p->job->line = y + 1;
+        return r;
+    }
+
+    while (!p->job->cancel && !p->drv_err && p->dst_y < p->dst_h) {
+        if (p->dst_y < p->pad_y) {
+            pipe_emit_drv_line(p, p->dst_y++, NULL);
+            continue;
+        }
+        if (p->dst_y >= p->pad_y + p->fit_h)
+            break;
+        int need_y = (int)((int64_t)(p->dst_y - p->pad_y) * p->src_h / p->fit_h);
+        if (need_y > y)
+            break;
+        if (need_y < y) {
+            pipe_emit_drv_line(p, p->dst_y++, NULL);
+            continue;
+        }
+        if (!px) {
+            pipe_emit_drv_line(p, p->dst_y++, NULL);
+        } else {
+            uint32_t acc = 0;
+            if (p->bytes_pp == 1) {
+                uint8_t *dst = p->scale_buf + p->pad_x;
+                for (int i = 0; i < p->fit_w; i++) {
+                    int sx = (int)(acc >> 16);
+                    if (sx >= p->src_w)
+                        sx = p->src_w - 1;
+                    dst[i] = px[sx];
+                    acc += p->x_step;
+                }
+            } else {
+                uint8_t *dst = p->scale_buf + (size_t)p->pad_x * 3u;
+                for (int i = 0; i < p->fit_w; i++) {
+                    int sx = (int)(acc >> 16);
+                    if (sx >= p->src_w)
+                        sx = p->src_w - 1;
+                    const uint8_t *sp = px + (size_t)sx * 3u;
+                    dst[0] = sp[0];
+                    dst[1] = sp[1];
+                    dst[2] = sp[2];
+                    dst += 3;
+                    acc += p->x_step;
+                }
+            }
+            pipe_emit_drv_line(p, p->dst_y++, p->scale_buf);
+        }
+    }
     p->job->line = y + 1;
-    return r;
+    return p->job->cancel ? 1 : (p->drv_err ? 4 : 0);
 }
 
 static int pipe_page_end(void *user, const raster_page_t *pg)
 {
     pipe_t *p = user;
+    if (p->scale) {
+        while (!p->job->cancel && !p->drv_err && p->dst_y < p->dst_h)
+            pipe_emit_drv_line(p, p->dst_y++, NULL);
+        free(p->scale_buf);
+        p->scale_buf = NULL;
+        p->scale = false;
+    }
+    if (p->drv_err)
+        return 4;
     if (s_cfg->driver->page_end(p->drv_job)) {
         p->drv_err = true;
         return 4;
@@ -1150,6 +1304,7 @@ static int print_document(conn_t *c, job_t *j)
          (long long)j->bytes, r < 0 ? ": " : "", r < 0 ? raster_strerror(r) : "");
     pthread_mutex_unlock(&s_lock);
     events_poke();
+    free(p->scale_buf);
     free(p);
     return status;
 }
@@ -1487,8 +1642,8 @@ int airprint_status_json(void *ctx, char *buf, size_t n)
     STR(s_cfg->name);
     PUT(",\"model\":");
     STR(s_cfg->make_model);
-    PUT(",\"color\":%s,\"duplex\":%s,\"resolutions\":[", s_cfg->driver->color ? "true" : "false",
-        s_cfg->driver->duplex ? "true" : "false");
+    PUT(",\"color\":%s,\"duplex\":%s,\"force_a4\":%s,\"resolutions\":[", s_cfg->driver->color ? "true" : "false",
+        s_cfg->driver->duplex ? "true" : "false", s_force_a4 ? "true" : "false");
     for (int i = 0; i < s_cfg->driver->nresolutions; i++)
         PUT("%s%d", i ? "," : "", s_cfg->driver->resolutions[i]);
     PUT("]");
@@ -1736,6 +1891,7 @@ int airprint_start(const airprint_config_t *cfg)
 {
     s_cfg = cfg;
     s_start = time(NULL);
+    s_config_change = s_start;
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, LISTEN_STACK_SIZE);

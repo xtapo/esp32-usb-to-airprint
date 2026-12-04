@@ -130,8 +130,9 @@ static bool mock_wifi_http(airprint_http_t *h, const char *method, const char *p
                          "\"use_static_ip\":false,\"static_ip\":\"\",\"netmask\":\"\",\"gateway\":\"\",\"dns\":\"\","
                          "\"has_password\":true,\"admin_protected\":false,\"ap_has_password\":false,\"ap_custom_ssid\":\"\","
                          "\"fw_version\":\"host\",\"fw_date\":\"host\",\"fw_partition\":\"host\",\"ota_state\":\"valid\","
-                         "\"driver\":\"canon-mg2500\",\"model\":\"Canon MG2500 series\",\"driver_count\":%d}",
-                         ndrv);
+                         "\"driver\":\"canon-mg2500\",\"model\":\"Canon MG2500 series\",\"driver_count\":%d,"
+                         "\"force_a4\":%s}",
+                         ndrv, airprint_get_force_a4() ? "true" : "false");
         airprint_http_send_ex(h, "200 OK", "application/json", "Cache-Control: no-store\r\n", buf, (size_t)n);
         return true;
     }
@@ -139,6 +140,20 @@ static bool mock_wifi_http(airprint_http_t *h, const char *method, const char *p
         static const char scan[] = "{\"networks\":[{\"ssid\":\"HomeWiFi\",\"rssi\":-48,\"secure\":true},"
                                    "{\"ssid\":\"Office_2.4G\",\"rssi\":-64,\"secure\":true}]}";
         airprint_http_send_ex(h, "200 OK", "application/json", "Cache-Control: no-store\r\n", scan, sizeof(scan) - 1);
+        return true;
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/api/settings")) {
+        char body[256];
+        int n = airprint_http_read_body(h, body, sizeof(body) - 1);
+        if (n > 0) {
+            body[n] = 0;
+            bool v = strstr(body, "true") != NULL;
+            airprint_set_force_a4(v);
+        }
+        char resp[64];
+        int rn = snprintf(resp, sizeof(resp), "{\"ok\":true,\"force_a4\":%s}",
+                          airprint_get_force_a4() ? "true" : "false");
+        airprint_http_send_ex(h, "200 OK", "application/json", "Cache-Control: no-store\r\n", resp, (size_t)rn);
         return true;
     }
     if (!strcmp(method, "POST") &&

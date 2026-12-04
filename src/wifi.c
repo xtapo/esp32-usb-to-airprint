@@ -44,6 +44,7 @@ static char s_static_ip[16];
 static char s_netmask[16];
 static char s_gateway[16];
 static char s_dns[16];
+static bool s_force_a4 = true;
 
 bool wifi_parse_ipv4(const char *s, uint32_t *out)
 {
@@ -440,6 +441,37 @@ void wifi_get_custom_ap_ssid(char *buf, size_t n)
         snprintf(buf, n, "%s", s_custom_ap_ssid);
 }
 
+static void load_force_a4(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK)
+        return;
+    uint8_t v = 1;
+    if (nvs_get_u8(h, "force_a4", &v) == ESP_OK)
+        s_force_a4 = v != 0;
+    nvs_close(h);
+}
+
+bool wifi_force_a4(void)
+{
+    return s_force_a4;
+}
+
+esp_err_t wifi_set_force_a4(bool enable)
+{
+    nvs_handle_t h;
+    ESP_RETURN_ON_ERROR(nvs_open(NVS_NS, NVS_READWRITE, &h), TAG, "nvs open");
+    esp_err_t err = nvs_set_u8(h, "force_a4", enable ? 1 : 0);
+    if (err == ESP_OK)
+        err = nvs_commit(h);
+    nvs_close(h);
+    if (err == ESP_OK) {
+        s_force_a4 = enable;
+        ESP_LOGI(TAG, "saved force_a4=%d", enable ? 1 : 0);
+    }
+    return err;
+}
+
 esp_err_t wifi_start(const char *default_hostname)
 {
     esp_err_t err = nvs_flash_init();
@@ -449,6 +481,7 @@ esp_err_t wifi_start(const char *default_hostname)
     }
     ESP_RETURN_ON_ERROR(err, TAG, "nvs");
 
+    load_force_a4();
     esp_read_mac(s_sta_mac, ESP_MAC_WIFI_STA);
     wifi_sec_cfg_t sec;
     wifi_load_sec_config(&sec);

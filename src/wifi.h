@@ -61,3 +61,5 @@ bool wifi_ap_has_password(void);
 void wifi_get_custom_ap_ssid(char *buf, size_t n);
 esp_err_t wifi_start_portal(void);
 int wifi_scan_json(char *buf, size_t n);
+bool wifi_force_a4(void);
+esp_err_t wifi_set_force_a4(bool enable);

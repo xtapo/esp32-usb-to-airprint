@@ -109,6 +109,12 @@ export const T = {
       otherWaysTitle: 'Other ways to print',
       otherWaysDesc:
         'iPhone, iPad and Mac: AirPrint (Share → Print). Android: the default print service. The button on the printer box scans a page into Files; press it twice for a test page, hold it to cancel.',
+      forceA4Title: 'Auto-fit Letter → A4',
+      forceA4Desc:
+        'Always advertise and print on A4. Automatically shrinks Letter jobs (~97%) so printers loaded with A4 paper will not fail with Out of paper.',
+      forceA4On: 'Auto-fit Letter → A4 enabled',
+      forceA4Off: 'Auto-fit Letter → A4 disabled (A4 & Letter allowed)',
+      forceA4AdminErr: 'Admin password required — change this setting on the WiFi & Setup page.',
     },
     scanner: {
       title: 'Scan',
@@ -234,6 +240,7 @@ export const T = {
       allPagesPlaceholder: (c: number) => `All ${c} pages, or e.g. 1-3, 5`,
       pagesRangeErr: (c: number) => `Pages 1 to ${c}, e.g. "1-3, 5"`,
       paper: 'Paper',
+      forceA4Hint: 'Auto-fit A4 is enabled on the printer box: jobs print on A4.',
       size: 'Size',
       fit: 'Fit to page',
       fill: 'Fill page',
@@ -439,6 +446,12 @@ export const T = {
       otherWaysTitle: 'Cách in khác',
       otherWaysDesc:
         'iPhone, iPad và Mac: dùng AirPrint (Chia sẻ → In). Android: dùng dịch vụ in mặc định. Nút cứng trên hộp mạch bấm 1 lần để scan vào Tệp tin, bấm đúp để in trang thử, giữ để hủy.',
+      forceA4Title: 'Tự ép khổ giấy A4 (Letter → A4)',
+      forceA4Desc:
+        'Chỉ báo khổ A4 qua AirPrint/IPP và tự thu nhỏ nhẹ (~97%) khi ứng dụng gửi khổ Letter, tránh lỗi máy in báo "Hết giấy" (Out of paper) do khay đang đặt A4.',
+      forceA4On: 'Đã bật tự ép khổ giấy A4',
+      forceA4Off: 'Đã tắt tự ép A4 (cho phép cả A4 & Letter)',
+      forceA4AdminErr: 'Cần mật khẩu quản trị — hãy chỉnh ở trang WiFi & Cài đặt.',
     },
     scanner: {
       title: 'Scan tài liệu',
@@ -564,6 +577,7 @@ export const T = {
       allPagesPlaceholder: (c: number) => `Tất cả ${c} trang, hoặc vd: 1-3, 5`,
       pagesRangeErr: (c: number) => `Từ trang 1 đến ${c}, vd: "1-3, 5"`,
       paper: 'Khổ giấy',
+      forceA4Hint: 'Đang bật tự ép khổ A4 trên hộp mạch: bản in sẽ tự căn vừa giấy A4.',
       size: 'Tỉ lệ',
       fit: 'Vừa trang',
       fill: 'Phủ đầy trang',

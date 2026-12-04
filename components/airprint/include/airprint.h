@@ -111,6 +111,11 @@ typedef struct {
 // -1 before airprint_start.
 int airprint_get_activity(airprint_activity_t *a);
 
+// Force all incoming jobs onto A4 (only advertising A4 via IPP and scaling
+// oversized / Letter rasters to fit A4). Default false for portable builds.
+void airprint_set_force_a4(bool enable);
+bool airprint_get_force_a4(void);
+
 #ifdef __cplusplus
 }
 #endif

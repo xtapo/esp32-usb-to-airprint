@@ -431,19 +431,29 @@ static void capt_add_reason(airprint_status_t *st, const char *reason)
         st->reasons[st->nreasons++] = reason;
 }
 
-static int capt_idle_poll_status(const printer_driver_t *d, const printer_io_t *io)
+static int capt_io_sendrecv(const printer_io_t *io, uint16_t cmd, const void *payload, size_t plen, uint8_t *reply,
+                            size_t rcap, size_t *rlen, int timeout_ms)
 {
-    if (!d || !io || !io->write || !io->read)
+    if (rlen)
+        *rlen = 0;
+    if (!io || !io->write || !io->read)
         return -1;
-    static const uint8_t cmd[4] = {
-        (uint8_t)(CAPT_CHKXSTATUS & 0xff), (uint8_t)(CAPT_CHKXSTATUS >> 8), 0x04, 0x00,
+    uint8_t hdr[4] = {
+        (uint8_t)(cmd & 0xff),
+        (uint8_t)(cmd >> 8),
+        (uint8_t)((4 + plen) & 0xff),
+        (uint8_t)((4 + plen) >> 8),
     };
-    if (io->write(io->ctx, cmd, sizeof(cmd)) < 0) {
-        CAPT_LOGW("idle poll: write failed");
+    if (io->write(io->ctx, hdr, sizeof(hdr)) < 0) {
+        CAPT_LOGW("idle cmd %04x: write header failed", cmd);
+        return -1;
+    }
+    if (plen > 0 && io->write(io->ctx, (const uint8_t *)payload, plen) < 0) {
+        CAPT_LOGW("idle cmd %04x: write payload failed", cmd);
         return -1;
     }
     if (io->flush && io->flush(io->ctx) < 0) {
-        CAPT_LOGW("idle poll: flush failed");
+        CAPT_LOGW("idle cmd %04x: flush failed", cmd);
         return -1;
     }
 
@@ -451,14 +461,14 @@ static int capt_idle_poll_status(const printer_driver_t *d, const printer_io_t *
     size_t got = 0;
     int retries = 0;
     while (got < sizeof(head)) {
-        int r = io->read(io->ctx, head + got, sizeof(head) - got, 500);
+        int r = io->read(io->ctx, head + got, sizeof(head) - got, timeout_ms);
         if (r < 0) {
-            CAPT_LOGW("idle poll: header read err (%d) at %zu", r, got);
+            CAPT_LOGW("idle cmd %04x: header read err (%d) at %zu", cmd, r, got);
             return -1;
         }
         if (r == 0) {
             if (++retries > 1) {
-                CAPT_LOGW("idle poll: header timeout at %zu", got);
+                CAPT_LOGW("idle cmd %04x: header timeout at %zu", cmd, got);
                 return -1;
             }
             continue;
@@ -471,10 +481,10 @@ static int capt_idle_poll_status(const printer_driver_t *d, const printer_io_t *
     bool bcd_valid = capt_bcd_len(head[2], head[3], &bcd_sz) && bcd_sz >= 6 && bcd_sz < sz;
     if (sz < 6)
         sz = 6;
-
-    uint8_t rbuf[96];
-    memset(rbuf, 0, sizeof(rbuf));
-    memcpy(rbuf, head + 4, 2);
+    if (reply && rcap > 0) {
+        size_t first = rcap < 2 ? rcap : 2;
+        memcpy(reply, head + 4, first);
+    }
 
     size_t total = 6;
     int timeouts = 0;
@@ -483,38 +493,124 @@ static int capt_idle_poll_status(const printer_driver_t *d, const printer_io_t *
         size_t want = sz - total;
         if (want > sizeof(chunk))
             want = sizeof(chunk);
-        int r = io->read(io->ctx, chunk, want, 500);
+        int r = io->read(io->ctx, chunk, want, timeout_ms);
         if (r < 0) {
-            CAPT_LOGW("idle poll: body read err (%d) at %zu/%zu [%02x %02x %02x %02x %02x %02x]", r, total, sz,
-                      head[0], head[1], head[2], head[3], head[4], head[5]);
+            CAPT_LOGW("idle cmd %04x: body read err (%d) at %zu/%zu [%02x %02x %02x %02x %02x %02x]", cmd, r, total,
+                      sz, head[0], head[1], head[2], head[3], head[4], head[5]);
             return -1;
         }
         if (r == 0) {
             if (bcd_valid && total == bcd_sz)
                 break;
             if (++timeouts > 1) {
-                CAPT_LOGW("idle poll: body timeout at %zu/%zu [%02x %02x %02x %02x %02x %02x]", total, sz, head[0],
-                          head[1], head[2], head[3], head[4], head[5]);
+                CAPT_LOGW("idle cmd %04x: body timeout at %zu/%zu [%02x %02x %02x %02x %02x %02x]", cmd, total, sz,
+                          head[0], head[1], head[2], head[3], head[4], head[5]);
                 return -1;
             }
             continue;
         }
         timeouts = 0;
-        if (total - 4 < sizeof(rbuf)) {
+        if (reply && total - 4 < rcap) {
             size_t off = total - 4;
-            size_t avail = sizeof(rbuf) - off;
+            size_t avail = rcap - off;
             size_t cp = (size_t)r < avail ? (size_t)r : avail;
-            memcpy(rbuf + off, chunk, cp);
+            memcpy(reply + off, chunk, cp);
         }
         total += (size_t)r;
     }
-    if (total - 4 < 22) {
-        CAPT_LOGW("idle poll: short reply %zu B [%02x %02x %02x %02x %02x %02x]", total, head[0], head[1], head[2],
-                  head[3], head[4], head[5]);
+    if (rlen)
+        *rlen = total - 4;
+    return 0;
+}
+
+static void capt_io_wait_ready(const printer_io_t *io)
+{
+    uint8_t r[64];
+    for (int t = 0; t < 20; t++) {
+        size_t rn = 0;
+        memset(r, 0, sizeof(r));
+        if (capt_io_sendrecv(io, CAPT_CHKSTATUS, NULL, 0, r, sizeof(r), &rn, 500) < 0)
+            return;
+        if (rn >= 1 && !(r[0] & 0x80u))
+            return;
+        capt_sleep_ms(100);
+    }
+}
+
+static int capt_idle_poll_once(const printer_driver_t *d, const printer_io_t *io)
+{
+    uint8_t rbuf[96];
+    size_t rlen = 0;
+    memset(rbuf, 0, sizeof(rbuf));
+    if (capt_io_sendrecv(io, CAPT_CHKXSTATUS, NULL, 0, rbuf, sizeof(rbuf), &rlen, 500) < 0)
+        return -1;
+    if (rlen < 22) {
+        CAPT_LOGW("idle poll: short reply %zu B", rlen + 4);
         return -1;
     }
-    capt_record_xstatus(variant_of(d), rbuf, total - 4);
+    capt_record_xstatus(variant_of(d), rbuf, rlen);
     return 0;
+}
+
+static bool capt_needs_idle_clear(void)
+{
+    if (!s_capt_status.valid)
+        return false;
+    uint16_t s0 = s_capt_status.status0;
+    uint16_t s1 = s_capt_status.status1;
+    uint16_t s2 = s_capt_status.status2;
+    uint16_t eng = s_capt_status.eng_status;
+    capt_variant_t v = s_capt_status.variant;
+
+    if (eng & (0x0100u | 0x4000u | 0x0002u))
+        return false;   // jam, cover open / no toner, service error
+    if (s1 & (0x0004u | 0x0080u))
+        return false;   // engine currently active / printing
+    if (v == CAPT_LBP3300 && (s2 & 0x00C0u) == 0)
+        return false;   // tray is genuinely out of paper
+
+    return (s0 & 0x0030u) != 0 || (v == CAPT_LBP3300 && (s1 & 0x4F00u) != 0) ||
+           (v != CAPT_LBP3300 && (s1 & 0x4000u) != 0);
+}
+
+static int capt_idle_poll_status(const printer_driver_t *d, const printer_io_t *io)
+{
+    if (!d || !io || !io->write || !io->read)
+        return -1;
+    if (capt_idle_poll_once(d, io) < 0)
+        return -1;
+
+#ifdef ESP_PLATFORM
+    static TickType_t s_last_clear_tick;
+    static bool s_has_clear_tick;
+#endif
+    if (!capt_needs_idle_clear()) {
+#ifdef ESP_PLATFORM
+        s_has_clear_tick = false;
+#endif
+        return 0;
+    }
+
+#ifdef ESP_PLATFORM
+    TickType_t now = xTaskGetTickCount();
+    if (s_has_clear_tick && (now - s_last_clear_tick) < pdMS_TO_TICKS(8000))
+        return 0;
+    s_last_clear_tick = now;
+    s_has_clear_tick = true;
+#endif
+
+    CAPT_LOGI("idle poll: auto-clearing latched error (s0=%04x s1=%04x s2=%04x eng=%04x)", s_capt_status.status0,
+              s_capt_status.status1, s_capt_status.status2, s_capt_status.eng_status);
+    static const uint8_t magic2[16] = {0xEE, 0xDB, 0xEA, 0xAD};
+    if (capt_io_sendrecv(io, CAPT_START_1, NULL, 0, NULL, 0, NULL, 1000) < 0 ||
+        capt_io_sendrecv(io, CAPT_START_2, NULL, 0, NULL, 0, NULL, 1000) < 0 ||
+        capt_io_sendrecv(io, CAPT_START_3, NULL, 0, NULL, 0, NULL, 1000) < 0)
+        return -1;
+    capt_io_wait_ready(io);
+    if (capt_io_sendrecv(io, CAPT_UPLOAD_2, magic2, sizeof(magic2), NULL, 0, NULL, 1000) < 0)
+        return -1;
+    capt_io_wait_ready(io);
+    return capt_idle_poll_once(d, io);
 }
 
 static void capt_status(const char *state, const char *detail, const char *data, airprint_status_t *st)

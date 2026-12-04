@@ -23,6 +23,7 @@ export interface PrinterState {
   model: string;
   color?: boolean;
   duplex?: boolean;
+  force_a4?: boolean;
   resolutions?: number[];
   connected: boolean;
   state: 'idle' | 'processing' | 'stopped';

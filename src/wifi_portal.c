@@ -1,5 +1,6 @@
 #include "wifi_portal.h"
 
+#include "airprint.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -313,7 +314,8 @@ bool wifi_portal_http(airprint_http_t *h, const char *method, const char *path)
         int n_drv = 0;
         while (printer_drivers[n_drv])
             n_drv++;
-        p += (size_t)snprintf(buf + p, 2048 - p, ",\"driver_count\":%d}", n_drv);
+        p += (size_t)snprintf(buf + p, 2048 - p, ",\"driver_count\":%d,\"force_a4\":%s}", n_drv,
+                              wifi_force_a4() ? "true" : "false");
         airprint_http_send_ex(h, "200 OK", "application/json", "Cache-Control: no-store\r\n", buf, p);
         free(buf);
         return true;
@@ -474,6 +476,32 @@ bool wifi_portal_http(airprint_http_t *h, const char *method, const char *path)
         airprint_http_send(h, "200 OK", "application/json", resp, (size_t)rn);
         if (rebooting)
             schedule_reboot();
+        return true;
+    }
+
+    if (post && strcmp(path, "/api/settings") == 0) {
+        if (!require_admin(h))
+            return true;
+        char body[256];
+        int n = airprint_http_read_body(h, body, sizeof(body) - 1);
+        if (n <= 0) {
+            airprint_http_send(h, "400 Bad Request", "application/json", "{\"error\":\"empty body\"}", 22);
+            return true;
+        }
+        body[n] = 0;
+        bool force_a4 = false;
+        if (!json_get_bool(body, "force_a4", &force_a4)) {
+            airprint_http_send(h, "400 Bad Request", "application/json", "{\"error\":\"missing force_a4\"}", 28);
+            return true;
+        }
+        if (wifi_set_force_a4(force_a4) != ESP_OK) {
+            airprint_http_send(h, "500 Internal Server Error", "application/json", "{\"error\":\"save failed\"}", 23);
+            return true;
+        }
+        airprint_set_force_a4(force_a4);
+        char resp[64];
+        int rn = snprintf(resp, sizeof(resp), "{\"ok\":true,\"force_a4\":%s}", force_a4 ? "true" : "false");
+        airprint_http_send_ex(h, "200 OK", "application/json", "Cache-Control: no-store\r\n", resp, (size_t)rn);
         return true;
     }
 

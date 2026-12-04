@@ -14,6 +14,7 @@
   const p = $derived(device.printer);
   const active = $derived(p?.jobs.find((j) => j.id === p.active && (j.state === 'processing' || j.state === 'pending')));
   let input: HTMLInputElement;
+  let savingForceA4 = $state(false);
 
   const status = $derived.by(() => {
     const t = i18n.t.printer;
@@ -89,6 +90,33 @@
       toast(i18n.t.printer.cancelingToast);
     } catch (e) {
       toast(i18n.t.printer.cannotCancel((e as Error).message), 'error');
+    }
+  }
+
+  async function toggleForceA4(e: Event) {
+    const el = e.target as HTMLInputElement;
+    const next = el.checked;
+    savingForceA4 = true;
+    try {
+      const r = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ force_a4: next }),
+      });
+      const d = (await r.json().catch(() => ({}))) as { ok?: boolean; error?: string };
+      if (r.status === 401) {
+        el.checked = !next;
+        toast(i18n.t.printer.forceA4AdminErr, 'error');
+        return;
+      }
+      if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      if (device.printer) device.printer.force_a4 = next;
+      toast(next ? i18n.t.printer.forceA4On : i18n.t.printer.forceA4Off, 'ok');
+    } catch (err) {
+      el.checked = !next;
+      toast(i18n.t.printer.failed((err as Error).message), 'error');
+    } finally {
+      savingForceA4 = false;
     }
   }
 </script>
@@ -189,6 +217,24 @@
     {/if}
   </section>
 
+  <section class="card card-pad setting-row">
+    <div class="row wrap">
+      <div class="grow">
+        <h2>{i18n.t.printer.forceA4Title}</h2>
+        <p class="muted small">{i18n.t.printer.forceA4Desc}</p>
+      </div>
+      <label class="switch" aria-label={i18n.t.printer.forceA4Title}>
+        <input
+          type="checkbox"
+          checked={Boolean(p?.force_a4)}
+          disabled={!device.online || savingForceA4}
+          onchange={toggleForceA4}
+        />
+        <span class="switch-track"></span>
+      </label>
+    </div>
+  </section>
+
   <section class="card card-pad tips">
     <h2>{i18n.t.printer.otherWaysTitle}</h2>
     <p class="muted small">
@@ -285,10 +331,12 @@
     border-top: 0;
     padding-top: 0;
   }
-  .tips {
+  .tips,
+  .setting-row {
     grid-column: 1 / -1;
   }
-  .tips h2 {
+  .tips h2,
+  .setting-row h2 {
     margin-bottom: 6px;
   }
   @media (max-width: 900px) {

@@ -502,6 +502,8 @@ typedef struct {
     bool custom_status2;
     uint8_t r26;
     bool block_output;
+    bool auto_clear_on_e0a5;
+    int clear_count;
     int cmds_seen[8]; // 0:A1A1, 1:A2A0, 2:D0A9, 3:C0A0, 4:C0A4, 5:E0A7, 6:E0A9
     int e1a9_count;
     int a0a8_count;
@@ -539,8 +541,16 @@ static int mock_capt_write(void *ctx, const uint8_t *data, size_t len)
             m->e1a9_count++;
             uint8_t r[6] = {0xA9, 0xE1, 0x06, 0x00, 0x00, 0x01};
             memcpy(m->reply, r, 6); m->rlen = 6; m->rpos = 0;
+        } else if (cmd == 0xE0A5) {
+            m->clear_count++;
+            if (m->auto_clear_on_e0a5) {
+                m->status0 &= (uint16_t)~0x0030u;
+                m->status1 &= (uint16_t)~0x4F00u;
+            }
+            uint8_t r[6] = {data[0], data[1], 0x06, 0x00, 0x00, 0x00};
+            memcpy(m->reply, r, 6); m->rlen = 6; m->rpos = 0;
         } else if (cmd == 0xE0A1 || cmd == 0xE0A2 || cmd == 0xE0A3 ||
-                   cmd == 0xE0A4 || cmd == 0xE0A5 || cmd == 0xE0A6 || cmd == 0xE0BA ||
+                   cmd == 0xE0A4 || cmd == 0xE0A6 || cmd == 0xE0BA ||
                    cmd == 0xA3A2 || cmd == 0xE1A1 || cmd == 0xE1A2 || cmd == 0xA0A1) {
             uint8_t r[6] = {data[0], data[1], 0x06, 0x00, 0x00, 0x00};
             memcpy(m->reply, r, 6); m->rlen = 6; m->rpos = 0;
@@ -1051,6 +1061,79 @@ int main(void)
         free(mc.tx.buf);
     }
     {
+        // Letter raster (5100x6600) printed on A4 (paper=0) must use A4 paper code (0x02) and scale right edge
+        const printer_driver_t *d = printer_driver_find("canon-lbp3300");
+        CHECK(d != NULL, "canon-lbp3300 letter-to-a4");
+        mock_capt_t mc = {.bcd_a2a0 = true};
+        printer_io_t io = {.write = mock_capt_write, .flush = mock_capt_flush, .read = mock_capt_read, .ctx = &mc};
+        void *job = d->job_begin(d, &io, 600, 0);
+        CHECK(job != NULL, "lbp3300 letter-to-a4 job_begin");
+        CHECK(d->page_begin(job, 5100, 6600, 1) == 0, "lbp3300 letter-to-a4 page_begin");
+        uint8_t *row = malloc(5100);
+        memset(row, 0xff, 5100);
+        memset(row + 4940, 0x00, 32);
+        for (int y = 0; y < 6600; y++)
+            CHECK(d->page_line(job, y, row) == 0, "lbp3300 letter-to-a4 page_line");
+        free(row);
+        CHECK(d->page_end(job) == 0, "lbp3300 letter-to-a4 page_end");
+        CHECK(d->job_end(job) == 0, "lbp3300 letter-to-a4 job_end");
+
+        int found_e1a9 = 0, found_d0a0 = 0, bands = 0;
+        size_t band10_off = 0, band10_len = 0, last_off = 0, last_len = 0;
+        for (size_t k = 0; k + 4 <= mc.tx.len;) {
+            uint16_t cmd = (uint16_t)(mc.tx.buf[k] | (mc.tx.buf[k + 1] << 8));
+            uint16_t plen = (uint16_t)(mc.tx.buf[k + 2] | (mc.tx.buf[k + 3] << 8));
+            if (plen < 4 || k + plen > mc.tx.len)
+                break;
+            if (cmd == 0xE1A9 && plen >= 12) {
+                found_e1a9++;
+                CHECK(mc.tx.buf[k + 4] == 0x02, "lbp3300 letter-to-a4 E1A9 paper expected 0x02, got %02x",
+                      mc.tx.buf[k + 4]);
+            } else if (cmd == 0xD0A9) {
+                for (size_t m = k + 4; m + 44 <= k + plen;) {
+                    uint16_t scmd = (uint16_t)(mc.tx.buf[m] | (mc.tx.buf[m + 1] << 8));
+                    uint16_t splen = (uint16_t)(mc.tx.buf[m + 2] | (mc.tx.buf[m + 3] << 8));
+                    if (splen < 4 || m + splen > k + plen)
+                        break;
+                    if (scmd == 0xD0A0 && splen >= 44) {
+                        found_d0a0++;
+                        CHECK(mc.tx.buf[m + 4 + 4] == 0x02,
+                              "lbp3300 letter-to-a4 D0A0 paper expected 0x02, got %02x", mc.tx.buf[m + 4 + 4]);
+                    }
+                    m += splen;
+                }
+            } else if (cmd == 0xC0A0 && plen > 4) {
+                if (bands == 10) {
+                    band10_off = k + 4;
+                    band10_len = (size_t)(plen - 4);
+                }
+                last_off = k + 4;
+                last_len = (size_t)(plen - 4);
+                bands++;
+            }
+            k += plen;
+        }
+        CHECK(found_e1a9 == 1 && found_d0a0 == 1 && bands == 97 && band10_len > 0 && last_len > 0,
+              "lbp3300 letter-to-a4 framing e1a9=%d d0a0=%d bands=%d", found_e1a9, found_d0a0, bands);
+        uint8_t *bdec = malloc(592u * 70u);
+        int eob10 = -1, eob_last = -1;
+        size_t out10 = hiscoa_decode_band(mc.tx.buf + band10_off, band10_len, 592u, 70u, bdec, &eob10);
+        bool right_ink = false;
+        for (int x = 4680; x < 4715; x++) {
+            if (bdec[10u * 592u + (unsigned)(x >> 3)] & (0x80u >> (x & 7))) {
+                right_ink = true;
+                break;
+            }
+        }
+        CHECK(out10 == 592u * 70u && eob10 == 0 && right_ink,
+              "lbp3300 letter-to-a4 right-edge ink scaled onto A4 (out=%zu eob=%d)", out10, eob10);
+        size_t out_l = hiscoa_decode_band(mc.tx.buf + last_off, last_len, 592u, 54u, bdec, &eob_last);
+        CHECK(out_l == 592u * 54u && eob_last == 1, "lbp3300 letter-to-a4 last band out=%zu eob=%d", out_l,
+              eob_last);
+        free(bdec);
+        free(mc.tx.buf);
+    }
+    {
         const printer_driver_t *d = printer_driver_find("hp-p1606dn");
         CHECK(d != NULL && d->duplex, "hp-p1606dn duplex");
         mem_buf_t out = {0};
@@ -1216,6 +1299,51 @@ int main(void)
                       strcmp(est.message, "Printer error") == 0,
                   "lbp3300 ctrl-err expected other-error / Printer error, got %d/%s", est.nreasons, est.message);
             free(mc_err.tx.buf);
+        }
+
+        // Idle auto-recovery: latched error clears automatically when tray has paper and hardware is healthy
+        {
+            mock_capt_t mc_rec = {
+                .status1 = 0x4000,
+                .custom_status2 = true,
+                .status2 = 0x0040,
+                .auto_clear_on_e0a5 = true,
+            };
+            printer_io_t io_rec = {
+                .write = mock_capt_write,
+                .flush = mock_capt_flush,
+                .read = mock_capt_read,
+                .ctx = &mc_rec,
+            };
+            CHECK(d->poll_status(d, &io_rec) == 0, "lbp3300 auto-clear poll_status");
+            CHECK(mc_rec.clear_count == 1, "lbp3300 expected 1 idle clear, got %d", mc_rec.clear_count);
+            airprint_status_t rst = {.connected = true};
+            d->status(NULL, NULL, NULL, &rst);
+            CHECK(rst.nreasons == 0, "lbp3300 expected ready after auto-clear, got %d reasons", rst.nreasons);
+            free(mc_rec.tx.buf);
+        }
+
+        // Idle auto-recovery must NOT clear when tray is genuinely out of paper
+        {
+            mock_capt_t mc_empty = {
+                .status1 = 0x4000,
+                .custom_status2 = true,
+                .status2 = 0x0000,
+                .auto_clear_on_e0a5 = true,
+            };
+            printer_io_t io_empty = {
+                .write = mock_capt_write,
+                .flush = mock_capt_flush,
+                .read = mock_capt_read,
+                .ctx = &mc_empty,
+            };
+            CHECK(d->poll_status(d, &io_empty) == 0, "lbp3300 empty poll_status");
+            CHECK(mc_empty.clear_count == 0, "lbp3300 empty tray must not auto-clear, got %d", mc_empty.clear_count);
+            airprint_status_t est = {.connected = true};
+            d->status(NULL, NULL, NULL, &est);
+            CHECK(est.nreasons >= 1 && strcmp(est.reasons[0], "media-empty-error") == 0,
+                  "lbp3300 empty tray expected media-empty-error");
+            free(mc_empty.tx.buf);
         }
     }
 

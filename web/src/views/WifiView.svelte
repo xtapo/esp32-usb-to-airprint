@@ -39,6 +39,7 @@
     driver: string;
     model: string;
     driver_count: number;
+    force_a4?: boolean;
   }
 
   interface ScannedNet {
@@ -80,6 +81,8 @@
   let showNewAdmin = $state(false);
   let clearAdminPass = $state(false);
   let savingSec = $state(false);
+  let forceA4 = $state(true);
+  let savingA4 = $state(false);
 
   // Web OTA
   let otaFile = $state<File | null>(null);
@@ -130,6 +133,7 @@
         gateway = d.gateway || '';
         dns = d.dns || '';
         apSsid = d.ap_custom_ssid || '';
+        forceA4 = d.force_a4 ?? true;
       }
     } catch {
       /* offline */
@@ -268,6 +272,33 @@
     }
   }
 
+  async function toggleForceA4(e: Event) {
+    const el = e.target as HTMLInputElement;
+    const next = el.checked;
+    if (!requireAdminInput()) {
+      el.checked = !next;
+      return;
+    }
+    savingA4 = true;
+    try {
+      const r = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...adminHeaders() },
+        body: JSON.stringify({ force_a4: next }),
+      });
+      const d = (await r.json().catch(() => ({}))) as { ok?: boolean; force_a4?: boolean; error?: string };
+      if (!r.ok || !d.ok) throw new Error(d.error || `HTTP ${r.status}`);
+      forceA4 = d.force_a4 ?? next;
+      toast(forceA4 ? i18n.t.printer.forceA4On : i18n.t.printer.forceA4Off, 'ok');
+    } catch (err) {
+      el.checked = !next;
+      forceA4 = !next;
+      toast(i18n.t.wifi.saveFailed((err as Error).message), 'error');
+    } finally {
+      savingA4 = false;
+    }
+  }
+
   function onPickOta(e: Event) {
     const el = e.target as HTMLInputElement;
     otaFile = el.files?.[0] ?? null;
@@ -389,6 +420,19 @@
       </div>
     </section>
   {/if}
+
+  <section class="card card-pad full">
+    <div class="row wrap">
+      <div class="grow">
+        <h2 style="margin-bottom:4px">{i18n.t.printer.forceA4Title}</h2>
+        <p class="muted small">{i18n.t.printer.forceA4Desc}</p>
+      </div>
+      <label class="switch" aria-label={i18n.t.printer.forceA4Title}>
+        <input type="checkbox" checked={forceA4} disabled={!info || savingA4} onchange={toggleForceA4} />
+        <span class="switch-track"></span>
+      </label>
+    </div>
+  </section>
 
   <section class="card card-pad">
     <div class="row head">

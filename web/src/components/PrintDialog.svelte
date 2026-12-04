@@ -66,6 +66,8 @@
   const count = $derived(src?.pages.length ?? file.pages ?? 1);
   const selected = $derived(parseRanges(range, count));
   const p = $derived(device.printer);
+  const forceA4 = $derived(p?.force_a4 === true);
+  const effectivePaper = $derived<PaperId>(forceA4 ? 'a4' : paper);
   const supportsColor = $derived(p?.color !== false);
   const supportsDuplex = $derived(p?.duplex === true);
   const supports300 = $derived(!p?.resolutions?.length || p.resolutions.includes(300));
@@ -100,7 +102,7 @@
   let previewToken = 0;
   $effect(() => {
     const s = src;
-    const opts = { paper, fit, orientation, pageIdx, gray: effectiveGray };
+    const opts = { paper: effectivePaper, fit, orientation, pageIdx, gray: effectiveGray };
     if (!s || !previewEl) return;
     const token = ++previewToken;
     const P = PAPERS[opts.paper];
@@ -126,7 +128,7 @@
   async function print() {
     if (!src || !selected?.length) return;
     const o: PrintOptions = {
-      paper,
+      paper: effectivePaper,
       fit,
       orientation,
       pages: selected,
@@ -249,9 +251,12 @@
         <div class="field">
           <span class="label">{i18n.t.printDialog.paper}</span>
           <div class="seg">
-            <button class:on={paper === 'a4'} onclick={() => (paper = 'a4')}>A4</button>
-            <button class:on={paper === 'letter'} onclick={() => (paper = 'letter')}>Letter</button>
+            <button class:on={effectivePaper === 'a4'} onclick={() => (paper = 'a4')}>A4</button>
+            <button class:on={effectivePaper === 'letter'} disabled={forceA4} onclick={() => (paper = 'letter')}>Letter</button>
           </div>
+          {#if forceA4}
+            <span class="small muted">{i18n.t.printDialog.forceA4Hint}</span>
+          {/if}
         </div>
         <div class="field">
           <span class="label">{i18n.t.printDialog.size}</span>
